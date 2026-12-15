@@ -61,7 +61,6 @@ async function firebaseQueue(): Promise<Enqueue> {
     if (!/^[\w-]+$/.test(id))
       throw new Error(`Invalid YouTube video ID: ${id}`);
     const url = new URL(`/videos/youtube-like-${id}.json`, database);
-    url.searchParams.set('print', 'silent');
     if (idToken) url.searchParams.set('auth', idToken);
 
     const response = await fetch(url, {

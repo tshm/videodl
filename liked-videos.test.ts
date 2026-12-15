@@ -36,6 +36,10 @@ test('skips historical likes, queues new likes once and retries failed writes', 
             ? Response.json({ idToken: 'firebase-token' }) : badRequest();
         }
         if (url.hostname === 'test.firebaseio.com') {
+          // Firebase rejects silent responses for conditional writes.
+          if (url.searchParams.get('print') === 'silent' && init.headers['If-Match']) {
+            return badRequest();
+          }
           const id = /^\\/videos\\/youtube-like-(\\w+)\\.json$/.exec(url.pathname)?.[1];
           if (!expected.includes(id) || init.method !== 'PUT' ||
               init.headers['If-Match'] !== 'null_etag' ||
@@ -45,7 +49,7 @@ test('skips historical likes, queues new likes once and retries failed writes', 
           if (id in rows) return Response.json(rows[id], { status: 412 });
           rows[id] = JSON.parse(init.body);
           writeFileSync('queue.json', JSON.stringify(rows));
-          return new Response(null, { status: 204 });
+          return Response.json(rows[id]);
         }
         if (init.headers.Authorization !== 'Bearer token') return badRequest();
         const params = url.searchParams;

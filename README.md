@@ -99,6 +99,10 @@ restarting the worker alone does not retry them.
 
 ## Usage
 
+For cron, run `./dl.sh` with `TARGET` set in `.env.local` or the environment.
+It imports new YouTube likes before updating yt-dlp and processing the queue.
+If the import fails, the downloader still runs and the script exits nonzero.
+
 To start the background downloader process:
 
 ```bash
