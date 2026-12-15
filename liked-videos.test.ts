@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-test('queues unseen likes without overwriting entries and retries failed writes', () => {
+test('skips historical likes, queues new likes once and retries failed writes', () => {
   const dir = mkdtempSync(join(tmpdir(), 'liked-videos-'));
   try {
     const preload = join(dir, 'api.ts');
@@ -16,6 +16,10 @@ test('queues unseen likes without overwriting entries and retries failed writes'
       const expected = process.env.EXPECT_DETAILS.split(',').filter(Boolean);
       const allowed = new Set(expected);
       const titles = { a: 'First', b: 'Second', c: '新着' };
+      Date.now = () => Date.parse(process.env.POLL_TIME);
+      let pages = 0;
+      process.on('exit', () => writeFileSync('poll.json', JSON.stringify({ pages, missing: [...allowed] })));
+      const like = (videoId, publishedAt) => ({ id: 'item-' + videoId, snippet: { resourceId: { videoId }, publishedAt } });
       globalThis.fetch = async (input, init) => {
         const url = new URL(input);
         if (url.hostname === 'oauth2.googleapis.com' &&
@@ -43,22 +47,37 @@ test('queues unseen likes without overwriting entries and retries failed writes'
           writeFileSync('queue.json', JSON.stringify(rows));
           return new Response(null, { status: 204 });
         }
-        if (url.pathname !== '/youtube/v3/videos' ||
-            init.headers.Authorization !== 'Bearer token') return badRequest();
+        if (init.headers.Authorization !== 'Bearer token') return badRequest();
         const params = url.searchParams;
-        if (params.get('part') === 'snippet' && params.has('id')) {
+        if (url.pathname === '/youtube/v3/channels' && params.get('mine') === 'true') {
+          return Response.json({ items: [{ contentDetails: { relatedPlaylists: { likes: 'LL' } } }] });
+        }
+        if (url.pathname === '/youtube/v3/videos' && params.has('id')) {
           const ids = params.get('id').split(',');
           if (!ids.every(id => allowed.delete(id))) return badRequest();
           return Response.json({ items: ids.map(id => ({ id, snippet: { title: titles[id] } })) });
         }
-        if (params.get('part') !== 'id' || params.get('myRating') !== 'like') return badRequest();
+        if (url.pathname !== '/youtube/v3/playlistItems' || params.get('playlistId') !== 'LL') return badRequest();
+        pages++;
+        const old = like('old', '2025-01-01T00:00:00Z');
+        const boundary = like('boundary', '2025-01-02T00:00:00Z');
+        if (process.env.INITIAL) return Response.json({ items: [old, boundary] });
         return Response.json(params.get('pageToken') === 'next'
-          ? { items: [{ id: process.env.NEW_LIKE ? 'c' : 'b' }] }
-          : { items: [{ id: 'a' }], nextPageToken: 'next' });
+          ? { items: [like(process.env.NEW_LIKE ? 'c' : 'b', '2025-01-02T01:00:00Z'), old] }
+          : { items: [like('a', '2025-01-02T01:00:00Z'), like('resurfaced', '2024-01-01T00:00:00Z')], nextPageToken: 'next' });
       };
     `,
     );
-    function run(expectedDetails = '', newLike = '', failWrite = ''): string {
+    function run(
+      expectedDetails = '',
+      {
+        newLike = false,
+        failWrite = '',
+        initial = false,
+        pages = 1,
+        time = '2025-01-02T02:00:00Z',
+      } = {},
+    ): string {
       const result = Bun.spawnSync({
         cmd: [
           process.execPath,
@@ -78,8 +97,10 @@ test('queues unseen likes without overwriting entries and retries failed writes'
           FIREBASE_EMAIL: 'queue@example.test',
           FIREBASE_PASSWORD: 'password',
           FAIL_WRITE: failWrite,
-          NEW_LIKE: newLike,
+          NEW_LIKE: newLike ? 'yes' : '',
           EXPECT_DETAILS: expectedDetails,
+          INITIAL: initial ? 'yes' : '',
+          POLL_TIME: initial ? '2025-01-02T00:00:00Z' : time,
         },
       });
       expect(result.stderr.toString()).toBe(
@@ -88,12 +109,18 @@ test('queues unseen likes without overwriting entries and retries failed writes'
           : '',
       );
       expect(result.exitCode).toBe(failWrite ? 1 : 0);
+      expect(JSON.parse(readFileSync(join(dir, 'poll.json'), 'utf8'))).toEqual({
+        pages,
+        missing: [],
+      });
       return result.stdout.toString();
     }
-    expect(run('a,b', '', 'b')).toBe(
+    expect(run('', { initial: true })).toBe('');
+    expect(JSON.parse(readFileSync(queue, 'utf8'))).toEqual({});
+    expect(run('a,b', { failWrite: 'b', pages: 2 })).toBe(
       '{"url":"https://www.youtube.com/watch?v=a","title":"First"}\n',
     );
-    expect(run('b')).toBe(
+    expect(run('b', { pages: 2 })).toBe(
       '{"url":"https://www.youtube.com/watch?v=b","title":"Second"}\n',
     );
     expect(run()).toBe('');
@@ -117,8 +144,12 @@ test('queues unseen likes without overwriting entries and retries failed writes'
       error: 'previous download failed',
     };
     writeFileSync(queue, JSON.stringify(rows));
-    expect(run('c', '1')).toBe('');
-    expect(run('', '1')).toBe('');
+    // A late addition behind the previous head is picked up on the daily scan.
+    expect(run('', { newLike: true, time: '2025-01-03T01:59:59Z' })).toBe('');
+    const daily = { newLike: true, time: '2025-01-03T02:00:00Z' };
+    expect(run('c', { ...daily, pages: 2 })).toBe('');
+    expect(run('', daily)).toBe('');
+    expect(run('', { newLike: true, pages: 2, time: '2025-01-04T02:00:00Z' })).toBe('');
     expect(JSON.parse(readFileSync(queue, 'utf8'))).toEqual(rows);
   } finally {
     rmSync(dir, { recursive: true });

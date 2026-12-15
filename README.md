@@ -172,16 +172,23 @@ chmod 600 .env
 bun run liked-videos.ts
 ```
 
-With a fresh SQLite file, the first run queues every like the API returns.
-Later runs queue only unseen IDs, even if you unlike and re-like a video.
+The first run with this version sets a permanent start time in the SQLite
+file, including when upgrading an existing file. Only videos added to your
+Liked videos playlist after that time are eligible. The video's original
+upload date does not matter. Previously processed IDs stay excluded, even
+if you unlike and re-like a video.
 Queue entries use `/videos/youtube-like-<id>` and contain `url`, `title`, and
 `mark: "youtube-like"`. Existing entries at that key are not overwritten.
 Each newly created entry is also printed as one `{"url":"…","title":"…"}` JSON
 line. A failed Firebase write leaves the ID unseen so it can be retried.
-Each run scans only IDs across all available pages
-([API limit: 1,000 videos](https://developers.google.com/youtube/v3/docs/videos/list#myRating));
-titles are fetched only for unseen IDs. Videos liked and unliked between runs
-cannot be detected.
+The first poll after installation or upgrade reads the entire
+[likes playlist](https://developers.google.com/youtube/v3/docs/playlistItems).
+Subsequent polls read through the page containing the previous successful
+poll's first playlist item, normally just one page (up to 50 likes). If that
+item is gone, polling continues to the end. The first poll at least 24 hours
+after the last full scan checks all pages again for delayed or reordered likes.
+Titles are fetched only for eligible IDs. Videos liked and unliked between
+polls may be missed.
 
 Keep `.youtube-likes.sqlite` between runs. For cron, use the same working
 directory or set `YOUTUBE_LIKES_DB` to an absolute path. Use a separate database

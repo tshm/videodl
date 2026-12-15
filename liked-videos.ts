@@ -2,7 +2,10 @@ import { Database } from 'bun:sqlite';
 import { writeFileSync } from 'node:fs';
 
 type LikedPage = {
-  items: { id: string }[];
+  items: {
+    id: string;
+    snippet: { publishedAt: string; resourceId: { videoId: string } };
+  }[];
   nextPageToken?: string;
 };
 type Video = { id: string; snippet: { title: string } };
@@ -84,6 +87,7 @@ async function firebaseQueue(): Promise<Enqueue> {
 }
 
 async function main(): Promise<void> {
+  const startedAt = Date.now();
   const { access_token } = await request<{ access_token: string }>(
     'https://oauth2.googleapis.com/token',
     {
@@ -102,28 +106,73 @@ async function main(): Promise<void> {
   );
   db.run('PRAGMA busy_timeout = 5000');
   db.run('CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY NOT NULL)');
+  // Keep the original cutoff even after failed polls, so retries stay eligible.
+  db.run(
+    'CREATE TABLE IF NOT EXISTS baseline (id INTEGER PRIMARY KEY, since INTEGER NOT NULL)',
+  );
+  db.run('INSERT INTO baseline (id, since) VALUES (1, ?) ON CONFLICT(id) DO NOTHING', [
+    startedAt,
+  ]);
+  const { since } = db
+    .query<{ since: number }, []>('SELECT since FROM baseline WHERE id = 1')
+    .get()!;
+  db.run(
+    'CREATE TABLE IF NOT EXISTS poll (id INTEGER PRIMARY KEY, head TEXT, full_scan INTEGER NOT NULL)',
+  );
+  const previous = db
+    .query<{ head: string | null; full_scan: number }, []>(
+      'SELECT head, full_scan FROM poll WHERE id = 1',
+    )
+    .get();
+  // Periodically reconcile late or reordered items behind the previous head.
+  const stopAt =
+    previous && startedAt - previous.full_scan < 24 * 60 * 60 * 1000
+      ? previous.head
+      : null;
   const insert = db.query(
     'INSERT INTO seen (id) VALUES (?) ON CONFLICT(id) DO NOTHING',
   );
   const seen = db.query('SELECT 1 FROM seen WHERE id = ?');
   let enqueue: Enqueue | undefined;
 
-  const url = new URL('https://www.googleapis.com/youtube/v3/videos');
-  const detailsUrl = new URL(url);
+  const auth = { headers: { Authorization: `Bearer ${access_token}` } };
+  const api = 'https://www.googleapis.com/youtube/v3/';
+  const channels = await request<{
+    items: { contentDetails: { relatedPlaylists: { likes: string } } }[];
+  }>(
+    `${api}channels?part=contentDetails&mine=true&fields=items(contentDetails(relatedPlaylists(likes)))`,
+    auth,
+  );
+  const playlistId = channels.items[0]?.contentDetails.relatedPlaylists.likes;
+  if (!playlistId) throw new Error('No YouTube likes playlist found');
+
+  const url = new URL('playlistItems', api);
+  url.search = new URLSearchParams({
+    part: 'id,snippet',
+    playlistId,
+    maxResults: '50',
+    fields: 'nextPageToken,items(id,snippet(publishedAt,resourceId(videoId)))',
+  }).toString();
+  const detailsUrl = new URL('videos', api);
   detailsUrl.searchParams.set('part', 'snippet');
   detailsUrl.searchParams.set('fields', 'items(id,snippet(title))');
-  url.search = new URLSearchParams({
-    part: 'id',
-    myRating: 'like',
-    maxResults: '50',
-    fields: 'nextPageToken,items(id)',
-  }).toString();
-  const auth = { headers: { Authorization: `Bearer ${access_token}` } };
+  let head: string | null = null;
+  let fullScan = startedAt;
   while (true) {
     const page = await request<LikedPage>(url, auth);
-    const unseen = page.items.filter(({ id }) => !seen.get(id));
+    head ??= page.items[0]?.id ?? null;
+    const unseen: string[] = [];
+    let reachedHead = false;
+    for (const { id: itemId, snippet } of page.items) {
+      if (itemId === stopAt) reachedHead = true;
+      // Playlist addition time, not the original video's upload time.
+      const id = snippet.resourceId.videoId;
+      if (Date.parse(snippet.publishedAt) > since && !seen.get(id)) {
+        unseen.push(id);
+      }
+    }
     if (unseen.length) {
-      detailsUrl.searchParams.set('id', unseen.map(({ id }) => id).join(','));
+      detailsUrl.searchParams.set('id', unseen.join(','));
       const { items } = await request<{ items: Video[] }>(detailsUrl, auth);
       for (const { id, snippet } of items) {
         if (seen.get(id)) continue;
@@ -139,9 +188,20 @@ async function main(): Promise<void> {
         }
       }
     }
-    // ponytail: scan every available page; a seen ID does not establish a time cutoff.
     if (!page.nextPageToken) break;
+    if (previous && reachedHead) {
+      fullScan = previous.full_scan;
+      break;
+    }
     url.searchParams.set('pageToken', page.nextPageToken);
+  }
+
+  // Advance only after all writes succeed, including the boundary page.
+  if (!previous || head !== previous.head || fullScan !== previous.full_scan) {
+    db.run(
+      'INSERT OR REPLACE INTO poll (id, head, full_scan) VALUES (1, ?, ?)',
+      [head, fullScan],
+    );
   }
 }
 
