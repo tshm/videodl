@@ -29,7 +29,13 @@ Configure Environment
 
 - Create a `.env` file in the project root.
 - Add your Firebase project configuration credentials to the `.env` file. You can find these in your Firebase project settings.
-- Update your Firebase Realtime Database security rules. The included `rule.json` is a good starting point, which requires user authentication for read/write access.
+- Use [`rule.json`](rule.json) as a template for UID-restricted Realtime
+  Database rules. Replace `REPLACE_WITH_WORKER_UID` with the authenticated
+  downloader's Firebase Authentication UID and `REPLACE_WITH_LIKES_WRITER_UID`
+  with the likes poller's Firebase Authentication UID. The template gives the
+  downloader read/write access and the poller write access. The bundled
+  downloader does not sign in to Firebase by itself; it cannot access a queue
+  protected by these rules without separate authentication setup.
 
 ### YouTube PO Tokens
 
@@ -109,6 +115,78 @@ Run the isolated queue regression checks without Firebase access or downloads:
 ```bash
 bun test ./index.test.ts
 ```
+
+### Queue newly seen YouTube likes
+
+#### 1. Create an OAuth client
+
+1. Sign in to the [Personal mode setup page](https://console.cloud.google.com/auth/overview/personal)
+   with the Google account whose YouTube likes you want to read. Select or
+   create a Personal mode project. An existing External project cannot be
+   converted to Personal mode; create a separate project instead.
+2. Choose **Web application** because OAuth Playground handles the browser
+   callback. Add `https://developers.google.com/oauthplayground` (no trailing
+   slash) under **Authorized redirect URIs**.
+3. Create the client and save its **Client ID** and **Client secret** from the
+   creation dialog. In the same project, enable
+   [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com).
+
+[Personal mode](https://support.google.com/cloud/answer/15549945#user-type-personal)
+is limited to the account that created the app, requires no OAuth verification,
+and avoids the seven-day refresh token expiration of **External / Testing**
+for this scope.
+
+#### 2. Get a refresh token
+
+1. Open [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/).
+   In the gear menu, enable **Use your own OAuth credentials**, enter the
+   client ID and secret, set **Access type** to **Offline** and **Force prompt**
+   to **Consent Screen**.
+2. In **Step 1**, enter `https://www.googleapis.com/auth/youtube.readonly`,
+   select **Authorize APIs**, and grant access as the account whose likes you
+   want to read.
+3. In **Step 2**, select **Exchange authorization code for tokens** and save
+   the **Refresh token**, not the **Access token**. Step 3 is not needed.
+
+#### 3. Configure and run
+
+Add the `YOUTUBE_` entries from [`.env.sample`](.env.sample) to your local `.env`
+without overwriting any existing settings. Fill in `YOUTUBE_CLIENT_ID` and
+`YOUTUBE_CLIENT_SECRET` from the client creation dialog and
+`YOUTUBE_REFRESH_TOKEN` from Playground. Do not commit or share those values.
+The script exchanges the refresh token for an access token on each run, so
+browser authorization is not needed for scheduled runs.
+
+Use the worker's `databaseURL` for Firebase Realtime Database. Before enabling
+**Email/Password** in Firebase Authentication, make sure the deployed rules
+deny queue access to non-allowlisted users, including on ancestor paths.
+Do not use `auth !== null` alone: anyone who signs up could otherwise access
+the queue. Once the provider is enabled, create a dedicated poller user in
+Firebase Authentication and add its UID to the deployed rules as
+`REPLACE_WITH_LIKES_WRITER_UID`. Set `apiKey`, `FIREBASE_EMAIL`, and
+`FIREBASE_PASSWORD` in `.env`. Use the Firebase project's API key, not a
+YouTube API key.
+
+```bash
+chmod 600 .env
+bun run liked-videos.ts
+```
+
+With a fresh SQLite file, the first run queues every like the API returns.
+Later runs queue only unseen IDs, even if you unlike and re-like a video.
+Queue entries use `/videos/youtube-like-<id>` and contain `url`, `title`, and
+`mark: "youtube-like"`. Existing entries at that key are not overwritten.
+Each newly created entry is also printed as one `{"url":"…","title":"…"}` JSON
+line. A failed Firebase write leaves the ID unseen so it can be retried.
+Each run scans only IDs across all available pages
+([API limit: 1,000 videos](https://developers.google.com/youtube/v3/docs/videos/list#myRating));
+titles are fetched only for unseen IDs. Videos liked and unliked between runs
+cannot be detected.
+
+Keep `.youtube-likes.sqlite` between runs. For cron, use the same working
+directory or set `YOUTUBE_LIKES_DB` to an absolute path. Use a separate database
+per account. IDs saved by earlier versions remain seen and are not backfilled.
+The script only queues videos; the downloader handles downloading separately.
 
 ## Dependencies
 

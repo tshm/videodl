@@ -1,7 +1,8 @@
 {
-"rules": {
-  "videos": {
-    ".read": "auth !== null",
-    ".write": "auth !== null"
+  "rules": {
+    "videos": {
+      ".read": "auth != null && auth.uid == 'REPLACE_WITH_WORKER_UID'",
+      ".write": "auth != null && (auth.uid == 'REPLACE_WITH_WORKER_UID' || auth.uid == 'REPLACE_WITH_LIKES_WRITER_UID')"
+    }
   }
 }

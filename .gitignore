@@ -18,3 +18,4 @@ tmp
 .yt-dlp.conf
 .env.local
 .yt-dlp-plugins/
+.youtube-likes.sqlite*
