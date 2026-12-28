@@ -93,9 +93,8 @@ restrictions; see the [provider's warning](https://github.com/Brainicism/bgutil-
 and [YouTube troubleshooting guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#youtube).
 Use cookies only when needed: the latter documents account-ban risks.
 
-After verifying an actual download succeeds, remove only the affected Firebase
-`/videos/{id}/error` field to requeue that item. Rows with `error` are skipped;
-restarting the worker alone does not retry them.
+After fixing the download issue, clear both `failureCount` and `error` on the
+affected `/videos/{id}` row to give it a fresh set of attempts.
 
 ## Usage
 
@@ -113,6 +112,13 @@ Successful downloads are marked `watched=true` and then removed from `/videos`.
 Each run also deletes any existing `watched=true` rows, including rows with an
 error or no URL. `LIMIT` caps eligible downloads, not completed-row cleanup.
 Dry runs skip download writes but still delete existing watched rows.
+
+A failed download stores the latest `error` and increments `failureCount` in
+Firebase. The worker makes at most one attempt per item per run. Once the count
+reaches `MAX_FAILURES`, later runs leave the item in the queue without attempting
+it. The default is `3`; set `MAX_FAILURES` to a positive integer in `.env.local`
+(for `dl.sh`) or in the environment. An older row with only `error` counts as
+one prior failure.
 
 Run the isolated queue regression checks without Firebase access or downloads:
 

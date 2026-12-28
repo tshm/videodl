@@ -10,13 +10,17 @@ type Video = {
   url?: string;
   watched?: boolean;
   error?: string;
+  failureCount?: number;
 };
 
 async function runQueue(
   rows: Record<string, Video>,
   dryRun: boolean,
-  removeFailure = '',
-  expectedExitCode = 0,
+  { removeFailure = '', expectedExitCode = 0, maxFailures }: {
+    removeFailure?: string;
+    expectedExitCode?: number;
+    maxFailures?: string;
+  } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'videodl-queue-'));
   const preload = join(dir, 'firebase.ts');
@@ -44,13 +48,22 @@ mock.module('firebase/database', () => ({
   },
   set: async (path, value) => {
     const [, , id, field] = path.split('/');
-    if (id === process.env.QUEUE_REMOVE_FAILURE) throw 'permission denied';
     rows[id][field] = value;
+  },
+  update: async (path, values) => {
+    Object.assign(rows[path.split('/')[2]], values);
   },
 }));
 `,
     );
-    await writeFile(downloader, '#!/bin/sh\nprintf \'{}\\n\'\n', { mode: 0o755 });
+    await writeFile(downloader, `#!/bin/sh
+for arg do
+  case "$arg" in
+    --dump-single-json) printf '{}\\n'; exit 0 ;;
+    https://example.com/fail) printf 'download failed' >&2; exit 1 ;;
+  esac
+done
+`, { mode: 0o755 });
     const proc = Bun.spawnSync(
       [process.execPath, '--preload', preload, worker, dir],
       {
@@ -58,6 +71,7 @@ mock.module('firebase/database', () => ({
           ...process.env,
           DRY_RUN: dryRun ? 'true' : '',
           LIMIT: '1',
+          MAX_FAILURES: maxFailures,
           YTDLP: downloader,
           databaseURL: 'https://videodl-test.invalid',
           QUEUE_REMOVE_FAILURE: removeFailure,
@@ -98,7 +112,7 @@ test('removes successful downloads immediately and still limits pending download
   const second = { title: 'second', url: 'https://example.com/second' };
   const rows = await runQueue(
     {
-      first: { title: 'first', url: 'https://example.com/first' },
+      first: { title: 'first', url: 'https://example.com/first', error: 'prior failure', failureCount: 2 },
       second,
     },
     false,
@@ -106,7 +120,7 @@ test('removes successful downloads immediately and still limits pending download
   expect(rows).toEqual({ second });
 });
 
-test('waits for other deletions when deletion and error persistence both fail', async () => {
+test('waits for other deletions when one deletion fails', async () => {
   const undeletable = { title: 'undeletable', watched: true };
   const rows = await runQueue(
     {
@@ -114,10 +128,33 @@ test('waits for other deletions when deletion and error persistence both fail', 
       removable: { title: 'removable', watched: true },
     },
     true,
-    'undeletable',
-    1,
+    { removeFailure: 'undeletable', expectedExitCode: 1 },
   );
   expect(rows).toEqual({
     undeletable,
   });
+});
+
+test('counts failures across runs and leaves the item pending after three', async () => {
+  const failed = { title: 'fails', url: 'https://example.com/fail' };
+  let rows: Record<string, Video> = { failed };
+  for (const failureCount of [1, 2, 3]) {
+    rows = await runQueue(rows, false);
+    expect(rows).toEqual({ failed: { ...failed, error: 'download failed', failureCount } });
+  }
+  const next = { title: 'next', url: 'https://example.com/next' };
+  expect(await runQueue({ ...rows, next }, false)).toEqual(rows);
+});
+
+test('applies a configured limit and counts legacy errors as one previous failure', async () => {
+  const failed = { title: 'fails', url: 'https://example.com/fail', error: 'legacy error' };
+  const options = { maxFailures: '2' };
+  const rows = await runQueue({ failed }, false, options);
+  expect(rows).toEqual({ failed: { ...failed, error: 'download failed', failureCount: 2 } });
+  expect(await runQueue(rows, false, options)).toEqual(rows);
+});
+
+test('rejects an invalid failure limit without touching the queue', async () => {
+  const rows = { watched: { title: 'watched', watched: true } };
+  expect(await runQueue(rows, false, { maxFailures: '0', expectedExitCode: 1 })).toEqual(rows);
 });

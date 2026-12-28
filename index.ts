@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getDatabase, ref, set, get, remove, child } from 'firebase/database';
+import { getDatabase, ref, set, get, remove, child, update } from 'firebase/database';
 import proc from 'process';
 import sanitize from 'sanitize-filename';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,7 @@ log.level = DRY_RUN ? 'debug' : 'info';
 if (DRY_RUN) log.debug('run as DRY_RUN');
 
 const LIMIT = +(process.env.LIMIT || 99);
+const MAX_FAILURES = Number(process.env.MAX_FAILURES ?? 3);
 
 function processArguments() {
   if (proc.argv.length > 2) {
@@ -135,6 +136,18 @@ function execDl({ cmd, cwd }: { cmd: string[]; cwd: string }) {
   };
 }
 
+type Video = {
+  title: string;
+  url: string;
+  error?: string;
+  failureCount?: number;
+  watched?: boolean;
+};
+
+function getFailureCount({ error, failureCount }: Video) {
+  return failureCount ?? (error === undefined ? 0 : 1);
+}
+
 function VideoDb() {
   return {
     getDatabaseInstance() {
@@ -154,19 +167,20 @@ function VideoDb() {
     ) {
       const database = this.getDatabaseInstance();
       const snapshot = await get(child(ref(database), 'videos'));
-      const obj: Record<
-        string,
-        { title: string; url: string; error?: string; watched?: boolean }
-      > = snapshot.val();
+      const obj: Record<string, Video> | null = snapshot.val();
       if (!obj) {
         log.info('empty list');
         return false;
       }
       let downloads = 0;
       const tasks = Object.entries(obj)
-        .filter(([_, { url, error, watched }]) => {
-          if (watched === true) return true;
-          if (!url || error || downloads >= LIMIT) return false;
+        .filter(([, video]) => {
+          if (video.watched === true) return true;
+          if (
+            !video.url ||
+            downloads >= LIMIT ||
+            getFailureCount(video) >= MAX_FAILURES
+          ) return false;
           downloads += 1;
           return true;
         })
@@ -174,24 +188,26 @@ function VideoDb() {
           video,
           videoRef: ref(database, `/videos/${videoId}`),
         }))
-        .map(async ({ video: { title, url, watched }, videoRef }) => {
-          try {
-            if (watched === true) {
-              log.info(`deleting pre-marked item: ${title}`);
-              await remove(videoRef);
-              return true;
-            }
-            await action({ title, url });
-            if (DRY_RUN) return true;
-            await set(child(videoRef, 'watched'), true);
+        .map(async ({ video, videoRef }) => {
+          const { title, url, watched } = video;
+          if (watched === true) {
+            log.info(`deleting pre-marked item: ${title}`);
             await remove(videoRef);
             return true;
+          }
+          try {
+            await action({ title, url });
           } catch (e) {
-            var msg = typeof e === 'string' ? e : JSON.stringify(e);
-            await set(child(videoRef, `error`), `${msg}`);
-            log.error(`videodl: download failed... ${title} (${msg})`);
+            const error = String(e);
+            const failureCount = getFailureCount(video) + 1;
+            log.error(`videodl: download failed (${failureCount}/${MAX_FAILURES}): ${title} (${error})`);
+            if (!DRY_RUN) await update(videoRef, { error, failureCount });
             return false;
           }
+          if (DRY_RUN) return true;
+          await set(child(videoRef, 'watched'), true);
+          await remove(videoRef);
+          return true;
         });
       const results = await Promise.allSettled(tasks);
       let success = true;
@@ -207,6 +223,10 @@ function VideoDb() {
 /** main procedure */
 async function main() {
   log.info('starting application ...');
+  if (!Number.isSafeInteger(MAX_FAILURES) || MAX_FAILURES < 1) {
+    log.error('MAX_FAILURES must be a positive integer');
+    return 1;
+  }
   const args = processArguments();
   if (!args) return 1;
   try {
