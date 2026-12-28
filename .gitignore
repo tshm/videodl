@@ -19,3 +19,4 @@ tmp
 .env.local
 .yt-dlp-plugins/
 .youtube-likes.sqlite*
+*.bkup
